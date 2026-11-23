@@ -1,0 +1,109 @@
+Với mục tiêu **chỉ hỗ trợ Tiếng Việt + CJK (Trung, Nhật, Hàn)** trên nền kiến trúc hiện tại của `ryzc` (C99, SDL3, GLES 2.0, 1 header `rl_gui.h`), đây là **Final Roadmap** tối ưu nhất, chia theo từng milestone có thể test độc lập ngay sau khi xong.
+
+---
+
+### Milestone 1: Nâng cấp GLES 2.0 Renderer sang Textured Batching
+*Mục tiêu: Vẽ chung cả `draw_rect` và chữ trong **1 draw call**, không đổi shader qua lại.*
+
+1. **Mở rộng `rlgui_Vertex` & Shader:**
+   - Thêm `u, v` vào `rlgui_Vertex` (chính là phần `loc_uv` bạn đã comment sẵn trong `src/rl/rl_gui.h`).
+   - Tạo 1 `GLuint atlas_tex` dạng `GL_ALPHA`, kích thước `1024×1024` (an toàn với `GL_MAX_TEXTURE_SIZE` trên mọi GPU GLES 2.0, chỉ tốn 1 MB VRAM).
+   - Fragment shader dùng công thức `vec4(v_color.rgb, v_color.a * texture2D(u_atlas, v_uv).a)`.
+2. **Ô pixel trắng `(0, 0)`:**
+   - Tô một ô `2×2` pixel giá trị `255` ở góc trên trái atlas.
+   - `draw_rect` gán `uv` của 4 đỉnh trỏ vào tâm ô trắng này.
+3. **Cơ chế Batch Flush:**
+   - Hiện tại `rlgui_render` đang `break` khi vượt `MAX_VERTICES` (`8192` vertices = `2048` quads).
+   - Khi hiển thị văn bản Việt/CJK, số ký tự rất nhanh chạm ngưỡng `2048` quads. Hãy tách phần `glBufferData` + `glDrawElements` thành một bước `flush_batch()` để khi đầy buffer (hoặc khi sắp reset atlas ở Milestone 4), renderer tự đẩy batch hiện tại ra GPU rồi điền tiếp từ đầu `vertices_array`.
+
+*Kiểm chứng:* Toàn bộ các `rlgui_draw_rect` trong `src/main.c` hiện tại vẫn lên hình y hệt, nhưng đã chạy qua texture pipeline.
+
+---
+
+### Milestone 2: Font Loader & Fallback Chain (`stb_truetype` + SDL3)
+*Mục tiêu: Hỗ trợ ghép 1 font Latin/Việt nhẹ + 1 (hoặc nhiều) font CJK mà không làm phình executable.*
+
+1. **Cách đóng gói Font hợp lý:**
+   - **Font chính (Latin + Tiếng Việt):** File thường chỉ ~100–300 KB. Có thể embed thẳng vào header hoặc đọc từ `assets/` bằng `SDL_GetBasePath()` + `SDL_LoadFile()`.
+   - **Font CJK:** Thường nặng 8–20 MB (ví dụ Noto Sans CJK / WenQuanYi). **Không nên embed** vào file C vì sẽ làm compiler cực chậm; hãy load ngoài qua `SDL_LoadFile()` (hoặc đọc từ `.pak` sau này).
+2. **Giữ `ttf_buffer` sống suốt vòng đời app:**
+   - Lưu một mảng nhỏ `fonts[MAX_FONTS]` (tối đa 3–4 font: `[0] Primary/Việt`, `[1] CJK`, `[2] Fallback Symbols`).
+   - Không được free `ttf_buffer` sau startup vì Dynamic Cache ở Milestone 4 sẽ cần rasterize thêm chữ CJK bất kỳ lúc nào trong runtime.
+3. **Tra cứu Fallback:**
+   ```
+   find_font_and_glyph(codepoint):
+       for i in 0 .. font_count - 1:
+           glyph_idx = stbtt_FindGlyphIndex(fonts[i], codepoint)
+           if glyph_idx != 0:
+               return (i, glyph_idx)
+       // Không font nào có -> fallback về '?' hoặc U+FFFD
+   ```
+
+*Kiểm chứng:* Thử truyền các codepoint `'ệ'`, `'漢'`, `'あ'`, `'한'` và xác nhận tìm đúng font index tương ứng.
+
+---
+
+### Milestone 3: UTF-8 Decoder (Nền tảng cho Tiếng Việt & CJK)
+*Mục tiêu: Đọc chuỗi `const char *` theo từng Unicode codepoint thay vì từng byte.*
+
+1. **Stateless UTF-8 Decoder (~25 dòng):**
+   - Viết hàm nhận `const char **cursor` -> đọc 1..4 bytes -> dịch `cursor` sang ký tự kế tiếp -> trả về `uint32_t codepoint`.
+   - Nếu gặp byte lỗi/truncated ở cuối chuỗi, nhảy qua 1 byte và trả `0xFFFD` (`U+FFFD`) để không bị infinite loop hay đọc tràn bộ nhớ.
+2. **Quy ước Tiếng Việt:**
+   - Dùng chuẩn **UTF-8 NFC (dựng sẵn)** — hầu hết code C, Linux terminal và bộ gõ chuẩn đều xuất NFC (`'ệ'` là 1 codepoint `U+1EC7`).
+   - *(Mẹo thực tế)*: Khi chọn font Tiếng Việt, nhớ test đủ các nguyên âm có 2 dấu như `ệ, ậ, ự, ử, ỗ, ắ` vì nhiều font nước ngoài ghi là "hỗ trợ Latin Extended" nhưng vẫn thiếu khối `Latin Extended Additional` (`U+1E00..U+1EFF`) của Tiếng Việt.
+
+*Kiểm chứng:* Decode chuỗi hỗn hợp `"Xin chào Việt Nam 漢字 ひらがな 한글"` và log ra đúng các giá trị `U+XXXX`.
+
+---
+
+### Milestone 4: Dynamic Glyph Cache (Shelf Packer + Hash Table)
+*Mục tiêu: Chỉ rasterize và upload lên GPU những ký tự thực sự xuất hiện trên màn hình.*
+
+1. **Hash Table cố định (Zero `malloc` mỗi frame):**
+   - Mảng `cache_slots[4096]` (open addressing / linear probing).
+   - **Key:** `(codepoint, pixel_size)` (hoặc hash 64-bit ghép từ cả hai).
+   - **Value:** `uv_rect`, `width`, `height`, `xoff`, `yoff`, `advance`.
+2. **Shelf Allocator (~30 dòng):**
+   - Duy trì `(shelf_x, shelf_y, shelf_h)` trên `1024×1024` atlas (bắt đầu từ `y = 2` để né ô pixel trắng ở `(0,0)`).
+   - Luôn cộng **padding 1px mỗi cạnh** (`w + 2, h + 2`) khi cấp phát chỗ trên atlas để `GL_LINEAR` filtering không bị lem pixel của ký tự kế bên.
+3. **Bẫy GLES 2.0 bắt buộc phải tránh:**
+   - Trước khi gọi `glTexSubImage2D` với bitmap `GL_ALPHA` (1 byte/pixel), **bắt buộc set `glPixelStorei(GL_UNPACK_ALIGNMENT, 1)`**! Mặc định OpenGL đặt alignment là `4`, nên bất kỳ glyph nào có bề rộng không chia hết cho 4 (như chữ `'i'`, `'l'`, `'1'`) sẽ bị xiên chéo/rác hình ngay lập tức.
+4. **Xử lý khi Atlas đầy:**
+   - Nếu `shelf_alloc` báo hết chỗ:
+     1. Gọi `flush_batch()` để vẽ hết những quad đã đẩy vào `vertices_array` với atlas cũ.
+     2. Xóa bảng `cache_slots`, reset `(shelf_x, shelf_y, shelf_h)` về đầu (giữ nguyên ô trắng `(0,0)`).
+     3. Cấp phát lại glyph hiện tại và vẽ tiếp bình thường.
+
+*Kiểm chứng:* Render 1 màn hình chứa hàng trăm chữ Hán/Nhật/Hàn + Tiếng Việt cùng lúc; kiểm tra hình ảnh không bị xiên (alignment) và không bị lem viền (padding).
+
+---
+
+### Milestone 5: `measure_text` & `draw_text` (Căn Baseline giữa Việt & CJK)
+*Mục tiêu: API đo và vẽ chữ chuẩn xác để làm bước đệm cho `Simple layout` và `Widgets`.*
+
+1. **Đồng bộ Baseline giữa Font Việt và Font CJK:**
+   - Hai file `.ttf` khác nhau (Latin vs CJK) có tỷ lệ `ascent` / `descent` khác nhau dù cùng `pixel_size`.
+   - Tuyệt đối không căn theo mép trên (`top`) của từng glyph; phải tính một đường **`baseline_y = top_y + primary_font_ascent`**, rồi đặt mọi glyph (cả Việt lẫn CJK) theo `baseline_y + glyph.yoff`. Như vậy chữ Việt và chữ CJK đứng cạnh nhau sẽ thẳng hàng chân.
+2. **Lưu trữ trong Command List (`rlgui_Context`):**
+   - Thêm `char text_pool[MAX_TEXT_BYTES]` vào `rlgui_Context` (reset `text_len = 0` trong `rlgui_begin`).
+   - `RLGUI_COMMAND_TEXT` chỉ lưu `{ x, y, pixel_size, color, text_offset, text_len }`.
+   - Lúc `rlgui_render` duyệt command list, mới chạy vòng lặp UTF-8 -> tra Dynamic Cache -> sinh vertices vào `vertices_array` (auto-flush khi đầy).
+3. **Hàm `rlgui_measure_text`:**
+   - Duyệt UTF-8 (có thể gọi cùng logic cache/metrics mà không cần push vertex), xử lý `\n` để trả về `{ width, height }`.
+
+*Kiểm chứng:* Vẽ chữ nằm căn giữa bên trong các nút màu (button quads) bạn đã có sẵn ở `src/main.c`.
+
+---
+
+### Milestone 6 (Lưu ý trước cho bước `textbox` ở TODO sau này)
+Khi bạn tiến tới làm `textbox` trong `README.md`, vì có **Telex/VNI (Tiếng Việt)** và **IME (Trung/Nhật/Hàn)**:
+- Không đọc ký tự gõ từ `SDL_EVENT_KEY_DOWN` (chỉ ra phím thô).
+- Kích hoạt `SDL_StartTextInput(window)` và xử lý:
+  - `SDL_EVENT_TEXT_INPUT`: nhận chuỗi UTF-8 hoàn chỉnh từ bộ gõ hệ thống (IBus/Fcitx5/Unikey...).
+  - `SDL_EVENT_TEXT_EDITING`: nhận chuỗi composition tạm thời (đang gõ dở Pinyin/Romaji/Hangul hoặc đang bỏ dấu) để hiển thị gạch chân ngay tại con trỏ.
+- Khi xóa lùi (`Backspace`), phải xóa **1 codepoint UTF-8** (1..4 bytes) chứ không phải xóa 1 `char` (sẽ làm hỏng byte giữa chừng của chữ `'ệ'` hoặc `'漢'`).
+
+---
+
+Khi nào bạn sẵn sàng bắt tay vào làm **Milestone 1** (bật UV + texture `GL_ALPHA` + ô trắng `(0,0)` trong `src/rl/rl_gui.h`), cứ nhắn mình nếu muốn thảo luận chi tiết thiết kế struct hoặc yêu cầu viết code C cho bước đó!

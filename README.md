@@ -6,10 +6,9 @@
 ## TODO
 - [ ] Simple GUI library
     - [x] Draw rect
-    - [ ] Simple layout
     - [ ] Text
+    - [ ] Simple layout
     - [ ] Label, button, checkbox, textbox, ....
-    - [ ] More layout
 - [ ] Unpack .pak file
 
 ## Resources
@@ -28,3 +27,9 @@ I read few blogs of him quiet a while ago when i searched about DOOM. Today i co
     - [Wayland-book: Must read, easy to follow](https://wayland-book.com/)
 
 
+### Folder structure
+src/main.c
+src/rl/rl_gui.h
+docs/refs/imgui/opengl3.cpp
+docs/refs/microui/microui.c
+docs/refs/microui/microui.h

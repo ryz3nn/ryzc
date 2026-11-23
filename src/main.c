@@ -1,13 +1,8 @@
-#include <SDL3/SDL.h>
-#include <SDL3/SDL_opengles2.h>
-
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
 
 #define RL_GUI_IMPL
-#define RL_GUI_PLATFORM_SDL3
-#define RL_GUI_BACKEND_GLES2
 #include "rl/rl_gui.h"
 
 #define TARGET_FPS 30
@@ -38,31 +33,31 @@ int main(void) {
 
     rlgui_begin(&ui, width, height);
     // Background card
-    rlgui_draw_rect(&ui, rlgui_create_rect(0, 0, width, height),
-                    rlgui_create_color(30, 34, 42, 255));
+    rlgui_draw_rect(&ui, rlgui_rect(0, 0, width, height),
+                    rlgui_color(255, 255, 255, 230));
 
     // Title bar
-    rlgui_draw_rect(&ui, rlgui_create_rect(0, 0, width, 36), rlgui_create_color(45, 52, 64, 255));
+    rlgui_draw_rect(&ui, rlgui_rect(0, 0, width, 36), rlgui_color(45, 52, 64, 255));
 
     // Simulated button quads
-    rlgui_draw_rect(&ui, rlgui_create_rect(60, 95, 120, 36),
-                    rlgui_create_color(66, 133, 244, 255)); // Blue button
-    rlgui_draw_rect(&ui, rlgui_create_rect(195, 95, 120, 36),
-                    rlgui_create_color(52, 168, 83, 255)); // Green button
-    rlgui_draw_rect(&ui, rlgui_create_rect(330, 95, 120, 36),
-                    rlgui_create_color(234, 67, 53, 255)); // Red button
+    rlgui_draw_rect(&ui, rlgui_rect(60, 95, 120, 36),
+                    rlgui_color(66, 133, 244, 255)); // Blue button
+    rlgui_draw_rect(&ui, rlgui_rect(195, 95, 120, 36),
+                    rlgui_color(52, 168, 83, 255)); // Green button
+    rlgui_draw_rect(&ui, rlgui_rect(330, 95, 120, 36),
+                    rlgui_color(234, 67, 53, 255)); // Red button
 
     // Divider line
-    rlgui_draw_rect(&ui, rlgui_create_rect(60, 155, 460, 2), rlgui_create_color(60, 68, 82, 255));
+    rlgui_draw_rect(&ui, rlgui_rect(60, 155, 460, 2), rlgui_color(60, 68, 82, 255));
 
     // Simulated progress bar (track + fill)
-    rlgui_draw_rect(&ui, rlgui_create_rect(60, 180, 460, 18),
-                    rlgui_create_color(20, 22, 28, 255)); // Track
-    rlgui_draw_rect(&ui, rlgui_create_rect(60, 180, 280, 18),
-                    rlgui_create_color(66, 133, 244, 200)); // Fill with alpha
+    rlgui_draw_rect(&ui, rlgui_rect(60, 180, 460, 18),
+                    rlgui_color(20, 22, 28, 255)); // Track
+    rlgui_draw_rect(&ui, rlgui_rect(60, 180, 280, 18),
+                    rlgui_color(66, 133, 244, 200)); // Fill with alpha
 
     // Translucent overlay badge
-    rlgui_draw_rect(&ui, rlgui_create_rect(60, 220, 180, 50), rlgui_create_color(255, 193, 7, 180));
+    rlgui_draw_rect(&ui, rlgui_rect(60, 220, 180, 50), rlgui_color(255, 193, 7, 180));
 
     // 2. Render
 
