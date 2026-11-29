@@ -1,0 +1,493 @@
+Dưới đây là **full pseudocode** cho toàn bộ pipeline font rendering hoàn chỉnh (từ lúc nạp file font đến lúc đo đạc và vẽ chữ lên màn hình), được thiết kế để khớp tự nhiên với kiến trúc batching + `GL_ALPHA` atlas bạn đã dựng ở Milestone 1 trong `ryzc`.
+
+---
+
+### Phần 1: Cấu trúc dữ liệu cốt lõi (Data Structures)
+
+```text
+CONSTANT MAX_FONTS        = 4
+CONSTANT ATLAS_SIZE       = 1024
+CONSTANT CACHE_CAPACITY   = 4096    // Nên là lũy thừa của 2 để dùng bitmask
+CONSTANT GLYPH_PADDING    = 1       // 1px mỗi cạnh chống texture bleeding
+CONSTANT WHITE_PIXEL_AREA = 2       // Ô trắng 2x2 nằm ở góc (0, 0)
+
+STRUCT FontSlot:
+    ttf_data    : BytePointer       // Giữ sống suốt vòng đời app
+    ttf_size    : Integer
+    owns_data   : Boolean           // True nếu load từ file ngoài (cần giải phóng lúc tắt)
+    font_info   : FontEngineInfo    // Cấu trúc nội bộ của thư viện font (vd: stbtt_fontinfo)
+    ascent      : Integer           // FUnits
+    descent     : Integer           // FUnits (thường âm)
+    line_gap    : Integer           // FUnits
+
+STRUCT FontBank:
+    fonts       : Array[MAX_FONTS] of FontSlot
+    count       : Integer
+
+STRUCT GlyphKey:
+    codepoint   : UInt32
+    pixel_size  : UInt16            // Quantize về số nguyên để key ổn định khi hash
+
+STRUCT GlyphEntry:
+    occupied    : Boolean
+    key         : GlyphKey
+    font_index  : Integer
+    glyph_index : Integer
+    // Tọa độ trên Atlas (pixel)
+    atlas_x     : Integer
+    atlas_y     : Integer
+    w           : Integer           // 0 nếu là khoảng trắng (' ')
+    h           : Integer
+    // Metrics đã nhân scale (pixel)
+    xoff        : Float             // Độ lệch từ (pen_x) đến mép trái bitmap
+    yoff        : Float             // Độ lệch từ (baseline_y) đến mép trên bitmap
+    advance     : Float             // Bước nhảy bút vẽ sang phải
+
+STRUCT ShelfPacker:
+    cursor_x    : Integer           // Vị trí x đang xếp dở trên hàng hiện tại
+    cursor_y    : Integer           // Vị trí y của hàng hiện tại
+    shelf_h     : Integer           // Chiều cao lớn nhất của hàng hiện tại
+
+STRUCT GlyphCache:
+    slots       : Array[CACHE_CAPACITY] of GlyphEntry
+    count       : Integer
+    packer      : ShelfPacker
+    atlas_tex   : TextureHandle
+```
+
+---
+
+### Phần 2: Nạp Font & Quản lý vòng đời (Milestone 2)
+
+```text
+FUNCTION font_bank_init(bank):
+    bank.count = 0
+
+FUNCTION font_bank_load_file(bank, relative_path) -> Boolean:
+    IF bank.count >= MAX_FONTS:
+        RETURN False
+
+    base_dir  = OS_get_executable_dir()         // SDL_GetBasePath() - không free
+    full_path = concat_path(base_dir, relative_path)
+
+    raw_bytes, size = OS_load_entire_file(full_path)   // SDL_LoadFile()
+    IF raw_bytes == NULL OR size == 0:
+        IF raw_bytes != NULL: OS_free_file(raw_bytes)
+        RETURN False
+
+    slot = bank.fonts[bank.count]
+    offset = font_engine_get_offset(raw_bytes, 0)
+    IF offset < 0 OR NOT font_engine_init(slot.font_info, raw_bytes, offset):
+        OS_free_file(raw_bytes)                // Dọn ngay nếu file font hỏng
+        RETURN False
+
+    slot.ttf_data  = raw_bytes
+    slot.ttf_size  = size
+    slot.owns_data = True
+    font_engine_get_vmetrics(slot.font_info, OUT slot.ascent, OUT slot.descent, OUT slot.line_gap)
+
+    bank.count += 1
+    RETURN True
+
+FUNCTION font_bank_destroy(bank):
+    FOR i FROM 0 TO bank.count - 1:
+        IF bank.fonts[i].owns_data AND bank.fonts[i].ttf_data != NULL:
+            OS_free_file(bank.fonts[i].ttf_data)
+        bank.fonts[i].ttf_data  = NULL
+        bank.fonts[i].owns_data = False
+    bank.count = 0
+```
+
+---
+
+### Phần 3: UTF-8 Decoder (Milestone 3)
+
+Nguyên tắc: Dịch con trỏ `cursor` qua từng ký tự; mọi chuỗi lỗi/bị cắt ngang ở cuối buffer đều chỉ nhảy qua 1 byte và trả `0xFFFD` để **không bao giờ lặp vô tận** hoặc đọc tràn bộ nhớ.
+
+```text
+FUNCTION utf8_next(IN_OUT cursor, end_ptr) -> UInt32:
+    IF cursor >= end_ptr:
+        RETURN 0
+
+    b0 = byte_at(cursor)
+
+    // 1 byte: 0xxxxxxx (ASCII)
+    IF (b0 & 0x80) == 0x00:
+        cursor += 1
+        RETURN b0
+
+    // 2 bytes: 110xxxxx 10xxxxxx
+    IF (b0 & 0xE0) == 0xC0:
+        IF cursor + 1 >= end_ptr: goto INVALID
+        b1 = byte_at(cursor + 1)
+        IF (b1 & 0xC0) != 0x80: goto INVALID
+        cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+        IF cp < 0x80: goto INVALID              // Chặn overlong encoding
+        cursor += 2
+        RETURN cp
+
+    // 3 bytes: 1110xxxx 10xxxxxx 10xxxxxx (Tiếng Việt có dấu & phần lớn CJK)
+    IF (b0 & 0xF0) == 0xE0:
+        IF cursor + 2 >= end_ptr: goto INVALID
+        b1 = byte_at(cursor + 1)
+        b2 = byte_at(cursor + 2)
+        IF (b1 & 0xC0) != 0x80 OR (b2 & 0xC0) != 0x80: goto INVALID
+        cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+        IF cp < 0x800 OR (cp >= 0xD800 AND cp <= 0xDFFF): goto INVALID // Chặn surrogate
+        cursor += 3
+        RETURN cp
+
+    // 4 bytes: 11110xxx 10xxxxxx 10xxxxxx 10xxxxxx (Emoji / CJK hiếm)
+    IF (b0 & 0xF8) == 0xF0:
+        IF cursor + 3 >= end_ptr: goto INVALID
+        b1 = byte_at(cursor + 1)
+        b2 = byte_at(cursor + 2)
+        b3 = byte_at(cursor + 3)
+        IF (b1 & 0xC0) != 0x80 OR (b2 & 0xC0) != 0x80 OR (b3 & 0xC0) != 0x80: goto INVALID
+        cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+        IF cp < 0x10000 OR cp > 0x10FFFF: goto INVALID
+        cursor += 4
+        RETURN cp
+
+INVALID:
+    cursor += 1
+    RETURN 0xFFFD
+```
+
+---
+
+### Phần 4: Fallback Chain (Milestone 2)
+
+```text
+FUNCTION find_font_and_glyph(bank, codepoint) -> (font_idx, glyph_idx):
+    // 1. Tìm đúng codepoint theo thứ tự ưu tiên: [0] Primary/Việt -> [1] CJK -> ...
+    FOR i FROM 0 TO bank.count - 1:
+        g = font_engine_find_glyph_index(bank.fonts[i].font_info, codepoint)
+        IF g != 0:
+            RETURN (i, g)
+
+    // 2. Fallback nếu không font nào hỗ trợ
+    FOR fallback_cp IN [0xFFFD, '?']:
+        FOR i FROM 0 TO bank.count - 1:
+            g = font_engine_find_glyph_index(bank.fonts[i].font_info, fallback_cp)
+            IF g != 0:
+                RETURN (i, g)
+
+    // 3. Đường cùng: ký tự .notdef (index 0) của font chính
+    RETURN (0, 0)
+```
+
+---
+
+### Phần 5: Dynamic Glyph Cache, Shelf Packer & Atlas Reset (Milestone 4)
+
+Đây là trái tim của hệ thống render chữ. Điểm mấu chốt: **khi atlas đầy giữa lúc vẽ, ta phải flush batch hiện tại lên GPU trước rồi mới reset atlas**, nếu không các quad đã xếp hàng trước đó sẽ bị đổi mất ảnh gốc!
+
+```text
+FUNCTION cache_init(cache, atlas_tex):
+    cache.atlas_tex = atlas_tex
+    cache_reset_packer_and_slots(cache)
+
+FUNCTION cache_reset_packer_and_slots(cache):
+    // Xóa toàn bộ hash table (set occupied = False)
+    FOR i FROM 0 TO CACHE_CAPACITY - 1:
+        cache.slots[i].occupied = False
+    cache.count = 0
+
+    // Đặt con trỏ packer né ô pixel trắng 2x2 ở góc (0, 0)
+    cache.packer.cursor_x = 0
+    cache.packer.cursor_y = WHITE_PIXEL_AREA    // Bắt đầu từ y = 2
+    cache.packer.shelf_h  = 0
+
+    // (Tùy chọn) Có thể xóa sạch phần atlas từ y = 2 trở xuống bằng 0 để debug đẹp hơn,
+    // nhưng về mặt logic không bắt buộc vì vùng mới sẽ được ghi đè bởi glTexSubImage2D + padding 0.
+
+FUNCTION shelf_alloc(packer, req_w, req_h) -> (ok, out_x, out_y):
+    // Cộng padding 1px mỗi phía để tránh GL_LINEAR lem pixel hàng xóm
+    padded_w = req_w + GLYPH_PADDING * 2
+    padded_h = req_h + GLYPH_PADDING * 2
+
+    IF padded_w > ATLAS_SIZE OR padded_h > ATLAS_SIZE:
+        RETURN (False, 0, 0)
+
+    // Không vừa chiều ngang kệ hiện tại -> xuống kệ mới
+    IF packer.cursor_x + padded_w > ATLAS_SIZE:
+        packer.cursor_x  = 0
+        packer.cursor_y += packer.shelf_h
+        packer.shelf_h   = 0
+
+    // Hết chiều dọc của atlas -> báo đầy
+    IF packer.cursor_y + padded_h > ATLAS_SIZE:
+        RETURN (False, 0, 0)
+
+    alloc_x = packer.cursor_x
+    alloc_y = packer.cursor_y
+
+    packer.cursor_x += padded_w
+    IF padded_h > packer.shelf_h:
+        packer.shelf_h = padded_h
+
+    RETURN (True, alloc_x, alloc_y)
+
+FUNCTION hash_key(key) -> UInt64:
+    // Trộn bit (vd: FNV-1a hoặc splitmix64) từ key.codepoint và key.pixel_size
+    h = (UInt64(key.codepoint) << 16) | UInt64(key.pixel_size)
+    h = mix_64bits(h)
+    RETURN h
+
+FUNCTION cache_lookup(cache, key) -> (found, slot_index):
+    mask = CACHE_CAPACITY - 1
+    idx  = hash_key(key) & mask
+
+    FOR step FROM 0 TO CACHE_CAPACITY - 1:
+        slot = cache.slots[idx]
+        IF NOT slot.occupied:
+            RETURN (False, idx)                 // Vị trí trống để chèn mới
+        IF slot.key.codepoint == key.codepoint AND slot.key.pixel_size == key.pixel_size:
+            RETURN (True, idx)                  // Cache Hit!
+        idx = (idx + 1) & mask                  // Linear probing
+
+    RETURN (False, -1)                          // Bảng hash đầy hoàn toàn
+
+FUNCTION get_or_bake_glyph(cache, bank, renderer, codepoint, pixel_size, allow_atlas_flush) -> GlyphEntry:
+    key = GlyphKey(codepoint, round_to_uint16(pixel_size))
+
+    // 1. Tra cứu nhanh trong Hash Table
+    (found, slot_idx) = cache_lookup(cache, key)
+    IF found:
+        RETURN cache.slots[slot_idx]
+
+    // Nếu bảng hash đầy (> 75% hoặc không còn slot), cũng flush & reset
+    IF slot_idx < 0 OR cache.count >= (CACHE_CAPACITY * 3 / 4):
+        IF allow_atlas_flush:
+            renderer_flush_batch(renderer)
+            cache_reset_packer_and_slots(cache)
+            (found, slot_idx) = cache_lookup(cache, key)
+        ELSE:
+            RETURN empty_glyph()
+
+    // 2. Tìm font & glyph qua Fallback Chain
+    (font_idx, glyph_idx) = find_font_and_glyph(bank, codepoint)
+    font = bank.fonts[font_idx]
+
+    // Tính scale theo font tương ứng
+    // (Lưu ý: tính scale theo pixel_size / (ascent - descent) giúp cỡ chữ thực tế đồng đều hơn)
+    scale = Float(pixel_size) / Float(font.ascent - font.descent)
+
+    // 3. Lấy thông số Horizontal Metrics
+    (adv_funits, lsb_funits) = font_engine_get_glyph_hmetrics(font.font_info, glyph_idx)
+    advance_px = Float(adv_funits) * scale
+
+    // 4. Tính bounding box bitmap trên CPU
+    (x0, y0, x1, y1) = font_engine_get_glyph_bitmap_box(font.font_info, glyph_idx, scale, scale)
+    bmp_w = x1 - x0
+    bmp_h = y1 - y0
+
+    entry = GlyphEntry()
+    entry.occupied    = True
+    entry.key         = key
+    entry.font_index  = font_idx
+    entry.glyph_index = glyph_idx
+    entry.xoff        = Float(x0)
+    entry.yoff        = Float(y0)
+    entry.advance     = advance_px
+
+    // Trường hợp khoảng trắng (' ', '\t', ký tự không có nét vẽ): không cần đụng vào atlas
+    IF bmp_w <= 0 OR bmp_h <= 0:
+        entry.w = 0
+        entry.h = 0
+        cache.slots[slot_idx] = entry
+        cache.count += 1
+        RETURN entry
+
+    // 5. Xin chỗ trên Texture Atlas
+    (ok, alloc_x, alloc_y) = shelf_alloc(cache.packer, bmp_w, bmp_h)
+    IF NOT ok:
+        IF allow_atlas_flush:
+            // Atlas đầy: Đẩy batch cũ ra GPU trước, rồi reset atlas & cache
+            renderer_flush_batch(renderer)
+            cache_reset_packer_and_slots(cache)
+
+            // Tìm lại slot trống mới và thử cấp phát lại đúng 1 lần
+            (_, slot_idx) = cache_lookup(cache, key)
+            (ok, alloc_x, alloc_y) = shelf_alloc(cache.packer, bmp_w, bmp_h)
+
+        IF NOT ok:
+            // Ký tự quá lớn so với cả ATLAS_SIZE -> bỏ qua nét vẽ để tránh crash/loop
+            entry.w = 0
+            entry.h = 0
+            RETURN entry
+
+    // 6. Rasterize thành bitmap có kèm 1px viền trống (0) xung quanh
+    padded_w = bmp_w + GLYPH_PADDING * 2
+    padded_h = bmp_h + GLYPH_PADDING * 2
+    temp_buf = allocate_zeroed_scratch_buffer(padded_w * padded_h) // Stack buffer + heap fallback
+
+    // Render glyph vào tâm của temp_buf (bắt đầu từ cột 1, hàng 1)
+    dest_ptr = offset(temp_buf, row = GLYPH_PADDING, col = GLYPH_PADDING, stride = padded_w)
+    font_engine_make_glyph_bitmap(font.font_info, dest_ptr, bmp_w, bmp_h, stride = padded_w, scale, scale, glyph_idx)
+
+    // 7. Upload lên GPU Texture Atlas
+    GPU_bind_texture(cache.atlas_tex)
+    GPU_pixel_store(UNPACK_ALIGNMENT, 1)        // Bắt buộc với bitmap 1 byte/pixel!
+    GPU_tex_sub_image_2d(
+        target = TEXTURE_2D,
+        x = alloc_x, y = alloc_y,
+        w = padded_w, h = padded_h,
+        format = ALPHA, type = UNSIGNED_BYTE,
+        pixels = temp_buf
+    )
+    free_scratch_buffer_if_heap(temp_buf)
+
+    // Lưu tọa độ thực của glyph (bỏ qua 1px viền padding để lấy UV chuẩn xác)
+    entry.atlas_x = alloc_x + GLYPH_PADDING
+    entry.atlas_y = alloc_y + GLYPH_PADDING
+    entry.w       = bmp_w
+    entry.h       = bmp_h
+
+    cache.slots[slot_idx] = entry
+    cache.count += 1
+    RETURN entry
+```
+
+---
+
+### Phần 6: Đo kích thước (`measure_text`) & Vẽ chữ (`draw_text` / `render`) (Milestone 5)
+
+#### A. Tính các thông số dòng chung từ Font chính `[0]`
+
+```text
+FUNCTION get_primary_line_metrics(bank, pixel_size) -> (ascent_px, line_height_px):
+    primary = bank.fonts[0]
+    scale   = Float(pixel_size) / Float(primary.ascent - primary.descent)
+    ascent_px      = Float(primary.ascent) * scale
+    line_height_px = Float(primary.ascent - primary.descent + primary.line_gap) * scale
+    RETURN (ascent_px, line_height_px)
+```
+
+#### B. Đo kích thước chuỗi (`measure_text`)
+*(Lưu ý: Khi đo text trước lúc render, không cần upload lên GPU; chỉ cần tra/tính metrics để đo, hoặc gọi chung `get_or_bake_glyph` với `allow_atlas_flush = False` nếu chỉ gọi trong lúc layout trước `render`.)*
+
+```text
+FUNCTION measure_text(bank, cache, text_str, pixel_size) -> (width, height):
+    IF text_str == NULL OR text_str is empty:
+        RETURN (0, 0)
+
+    (ascent_px, line_height_px) = get_primary_line_metrics(bank, pixel_size)
+
+    max_width  = 0.0
+    line_width = 0.0
+    line_count = 1
+
+    prev_font_idx  = -1
+    prev_glyph_idx = 0
+
+    cursor  = start_of(text_str)
+    end_ptr = end_of(text_str)
+
+    WHILE cursor < end_ptr:
+        cp = utf8_next(IN_OUT cursor, end_ptr)
+
+        IF cp == '\r':
+            CONTINUE
+        IF cp == '\n':
+            IF line_width > max_width: max_width = line_width
+            line_width     = 0.0
+            line_count    += 1
+            prev_font_idx  = -1
+            CONTINUE
+
+        // Lấy glyph (nếu chưa có trong cache thì tra trực tiếp metric không cần flush GPU)
+        glyph = lookup_or_measure_glyph_metrics(cache, bank, cp, pixel_size)
+
+        // Kerning chỉ hợp lệ khi 2 ký tự liên tiếp nằm trong CÙNG 1 file font
+        IF prev_font_idx == glyph.font_index AND prev_font_idx >= 0:
+            line_width += get_kerning_px(bank.fonts[glyph.font_index], prev_glyph_idx, glyph.glyph_index, pixel_size)
+
+        line_width    += glyph.advance
+        prev_font_idx  = glyph.font_index
+        prev_glyph_idx = glyph.glyph_index
+
+    IF line_width > max_width:
+        max_width = line_width
+
+    total_height = Float(line_count) * line_height_px
+    RETURN (max_width, total_height)
+```
+
+#### C. Đẩy lệnh vẽ và Sinh Vertex Batch trong `render`
+
+```text
+// 1. Phía Frontend (trong frame UI): chỉ lưu dữ liệu nhẹ vào Command List
+FUNCTION rlgui_draw_text(ctx, x, y, pixel_size, color, text_str):
+    IF text_str is empty OR color.a == 0:
+        RETURN
+    offset, len = copy_string_into_ctx_text_pool(ctx, text_str)
+    push_command(ctx, COMMAND_TEXT, { x, y, pixel_size, color, offset, len })
+
+
+// 2. Phía Backend (bên trong rlgui_render khi duyệt từng command):
+FUNCTION render_text_command(renderer, bank, cache, cmd):
+    (ascent_px, line_height_px) = get_primary_line_metrics(bank, cmd.pixel_size)
+
+    pen_x      = cmd.x
+    baseline_y = cmd.y + ascent_px          // Neo baseline chung theo font chính
+
+    prev_font_idx  = -1
+    prev_glyph_idx = 0
+
+    cursor  = cmd.text_ptr
+    end_ptr = cmd.text_ptr + cmd.text_len
+
+    WHILE cursor < end_ptr:
+        cp = utf8_next(IN_OUT cursor, end_ptr)
+
+        IF cp == '\r':
+            CONTINUE
+        IF cp == '\n':
+            pen_x          = cmd.x
+            baseline_y    += line_height_px
+            prev_font_idx  = -1
+            CONTINUE
+
+        // Bước này có thể tự gọi flush_batch + reset atlas nếu atlas đầy!
+        glyph = get_or_bake_glyph(cache, bank, renderer, cp, cmd.pixel_size, allow_atlas_flush = True)
+
+        // Cộng kerning nếu cùng font
+        IF prev_font_idx == glyph.font_index AND prev_font_idx >= 0:
+            pen_x += get_kerning_px(bank.fonts[glyph.font_index], prev_glyph_idx, glyph.glyph_index, cmd.pixel_size)
+
+        // Chỉ đẩy quad lên vertex buffer nếu glyph có pixel nhìn thấy
+        IF glyph.w > 0 AND glyph.h > 0:
+            // Kiểm tra đầy batch buffer (4 đỉnh cho 1 quad)
+            IF renderer.vertex_count + 4 > MAX_VERTICES:
+                renderer_flush_batch(renderer)
+
+            // Pixel snapping giúp chữ ở cỡ nhỏ sắc nét trên lưới pixel
+            qx = round(pen_x + glyph.xoff)
+            qy = round(baseline_y + glyph.yoff)
+            qw = Float(glyph.w)
+            qh = Float(glyph.h)
+
+            // Quy đổi tọa độ pixel trên atlas sang UV [0.0 .. 1.0]
+            u0 = Float(glyph.atlas_x)           / Float(ATLAS_SIZE)
+            v0 = Float(glyph.atlas_y)           / Float(ATLAS_SIZE)
+            u1 = Float(glyph.atlas_x + glyph.w) / Float(ATLAS_SIZE)
+            v1 = Float(glyph.atlas_y + glyph.h) / Float(ATLAS_SIZE)
+
+            // Đẩy 4 đỉnh (Top-Left, Top-Right, Bottom-Right, Bottom-Left) dùng chung EBO với draw_rect
+            push_quad_vertices(renderer, qx, qy, qw, qh, u0, v0, u1, v1, cmd.color)
+
+        pen_x         += glyph.advance
+        prev_font_idx  = glyph.font_index
+        prev_glyph_idx = glyph.glyph_index
+```
+
+---
+
+### Điểm kiểm tra tinh tế trong toàn bộ thiết kế trên
+1. **Không xảy ra lỗi lẫn Atlas:** Mọi cuộc gọi `renderer_flush_batch` nằm **trước** `cache_reset_packer_and_slots`, vì vậy các quad đang nằm trong `vertices_array` luôn được GPU vẽ xong bằng dữ liệu ảnh cũ trước khi atlas bị xóa trắng.
+2. **Định vị đồng bộ Việt + CJK:** Dù chữ `'ệ'` lấy `glyph.yoff` từ font Latin và chữ `'漢'` lấy `glyph.yoff` từ font CJK, cả hai đều cộng vào **cùng một `baseline_y`**, nên chân chữ tự động thẳng hàng.
+3. **Zero heap allocation trong vòng lặp vẽ:** Ngoại trừ trường hợp hiếm gặp một glyph quá lớn vượt scratch buffer trên stack, toàn bộ khung vẽ chạy bằng mảng cố định (`FontBank`, `GlyphCache`, `vertices_array`).
+
+Bạn thấy bước nào trong pseudocode trên cần mổ xẻ sâu hơn, hoặc muốn bắt đầu chuyển từng phần (bắt đầu từ **Milestone 2**) sang code C thực tế không?

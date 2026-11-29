@@ -1,0 +1,20 @@
+CompileFlags:
+  CompilationDatabase: build
+  Add: [-Wno-unused-function]
+
+---
+If:
+  PathMatch: src/rl/rl_gui\.h
+CompileFlags:
+  Add:
+    - -DRL_GUI_IMPL
+    # Thêm dòng dưới nếu bạn đặt STB_TRUETYPE_IMPLEMENTATION trong rl_gui.h:
+    # - -DSTB_TRUETYPE_IMPLEMENTATION
+
+---
+If:
+  PathMatch: include/stb_truetype\.h
+CompileFlags:
+  Add:
+    - -DSTB_TRUETYPE_IMPLEMENTATION
+

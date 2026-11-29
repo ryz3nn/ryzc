@@ -1,13 +1,10 @@
 #ifndef INCLUDE_RL_GUI_H
 #define INCLUDE_RL_GUI_H
 
-/// Quick test
-// #define RL_GUI_IMPL
-
-
 /// Vendoring
 #include <SDL3/SDL.h>
 #include <GLES2/gl2.h>
+#include "stb_truetype.h"
 
 /// Header
 #include <stddef.h>
@@ -21,17 +18,36 @@
 #define MAX_VERTICES (MAX_QUADS * 4)
 #define MAX_INDICES (MAX_QUADS * 6)
 #define ATLAS_SIZE 1024
+#define MAX_FONTS_COUNT 4
+#define MAX_PATH_BYTES 1024
 
-#endif // INCLUDE_RL_GUI_H
-
-///  Implementaion
-#ifdef RL_GUI_IMPL
-
+///  Declaration
 typedef enum {
   RLGUI_STATUS_OK = 0,
   RLGUI_STATUS_ERR = 1,
 } rlgui_Status;
 
+// Font
+typedef struct {
+  uint8_t* ttf_data;  
+  int ttf_size;
+  int is_dymanic_font;
+  stbtt_fontinfo font_info; 
+  int ascent;
+  int descent;
+  int line_gap;
+} rlgui_FontSlot;
+
+typedef struct {
+  rlgui_FontSlot fonts[MAX_FONTS_COUNT];
+  int count;
+} rlgui_FontBank;
+
+typedef struct {
+  int font_index;
+  int glyph_index;
+  int found;
+} rlgui_FontGlyphLookup;
 // Device
 typedef struct {
   SDL_Window *window;
@@ -41,13 +57,13 @@ typedef struct {
   GLuint vbo;
   GLuint ebo;
   GLuint atlas_tex;
+  rlgui_FontBank font_bank;
 
   GLint loc_projection;
   GLint loc_position;
   GLint loc_uv;
   GLint loc_color;
   GLint loc_atlas;
-
 } rlgui_DeviceData;
 
 // Context
@@ -89,21 +105,33 @@ typedef struct {
 } rlgui_Context;
 
 // Public API
-static int rlgui_init(rlgui_DeviceData *dd, const char *title, int width, int height);
-static void rlgui_render(rlgui_DeviceData *dd, rlgui_Context *ctx);
-static void rlgui_destroy(rlgui_DeviceData *dd);
+int rlgui_init(rlgui_DeviceData *dd, const char *title, int width, int height);
+void rlgui_render(rlgui_DeviceData *dd, rlgui_Context *ctx);
+void rlgui_destroy(rlgui_DeviceData *dd);
 
-static void rlgui_begin(rlgui_Context *ctx, int width, int height);
-static void rlgui_end(rlgui_Context *ctx);
-static rlgui_Rect rlgui_rect(float x, float y, float w, float h);
-static rlgui_Color rlgui_color(uint8_t r, uint8_t g,uint8_t b,uint8_t a);
+void rlgui_begin(rlgui_Context *ctx, int width, int height);
+void rlgui_end(rlgui_Context *ctx);
+rlgui_Rect rlgui_rect(float x, float y, float w, float h);
+rlgui_Color rlgui_color(uint8_t r, uint8_t g,uint8_t b,uint8_t a);
 
+#endif // INCLUDE_RL_GUI_H
+
+///  Implementaion
+#ifdef RL_GUI_IMPL
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
 // Helper
 static GLuint rlgui__load_shader(GLenum type, const char *src);
 static rlgui_Command *rlgui__ctx_push_cmd(rlgui_Context *ctx, rlgui_CommandType type);
 static void rlgui__draw_flush_batch(rlgui_DeviceData *dd, rlgui_Vertex *vertices_array, int *vertex_count);
-
-// Backend
+static int rlgui__font_bank_init(rlgui_FontBank *font_bank);
+static void rlgui__font_bank_destroy(rlgui_FontBank *font_bank);
+static int rlgui__font_bank_load_file(rlgui_FontBank *font_bank, const char *path, int collection_index);
+static int rlgui__font_bank_load_static(rlgui_FontBank *font_bank, uint8_t *data_ptr, int data_size, int collection_index);
+static void rlgui__font_find_exact_glyph(rlgui_FontBank *font_bank, int codepoint, int *ok, int* font_index, int *glyph_index);
+static void rlgui__font_find_glyph(rlgui_FontBank *font_bank, int codepoint, rlgui_FontGlyphLookup *glyph);
+       //
+       //
 static GLuint rlgui__load_shader(GLenum type, const char *src) {
   GLint compiled;
   GLuint shader = glCreateShader(type);
@@ -136,7 +164,185 @@ static void rlgui__draw_flush_batch(rlgui_DeviceData *dd, rlgui_Vertex *vertices
   *vertex_count = 0;
 }
 
-static int rlgui_init(rlgui_DeviceData *dd, const char *title, int width, int height) {
+static int rlgui__font_bank_init(rlgui_FontBank *font_bank) {
+  if (font_bank == NULL) {
+    return 0;
+  }
+
+  font_bank->count = 0;
+  for (int i = 0; i < MAX_FONTS_COUNT; i++) {
+    rlgui_FontSlot *slot = &font_bank->fonts[i];
+    slot->ttf_data = NULL;
+    slot->ttf_size = 0;
+    slot->is_dymanic_font = 0;
+    slot->ascent = 0;
+    slot->descent = 0;
+    slot->line_gap = 0;
+  }
+  return 1;
+}
+
+static void rlgui__font_bank_destroy(rlgui_FontBank *font_bank) {
+  if (font_bank == NULL) return;
+   
+  for (int i = 0; i < MAX_FONTS_COUNT; i++) {
+    rlgui_FontSlot *slot = &font_bank->fonts[i];
+    if (slot->is_dymanic_font != 0 && slot->ttf_data != NULL) {
+      SDL_free(slot->ttf_data);
+    }
+    slot->ttf_data = NULL;
+    slot->ttf_size = 0;
+    slot->is_dymanic_font = 0;
+    slot->ascent = 0;
+    slot->descent = 0;
+    slot->line_gap = 0;
+  }
+  font_bank->count = 0;
+}
+
+static int rlgui__font_bank_load_file(rlgui_FontBank *font_bank, const char *relative_path, int collection_index) {
+  if (font_bank == NULL || relative_path == NULL) {
+    fprintf(stderr, "Font bank or Path is NULL\n");
+    return 0;
+  }
+  if (font_bank->count >= MAX_FONTS_COUNT) {
+    fprintf(stderr, "Font bank is full\n");
+    return 0;
+  }
+  const char *base_path = SDL_GetBasePath();
+  if (base_path == NULL) {
+    fprintf(stderr, "Base path not found\n");
+    return 0;
+  }
+  char full_path[MAX_PATH_BYTES];
+  int written = snprintf(full_path, MAX_PATH_BYTES, "%s%s", base_path, relative_path);
+  if (written < 0 || written > MAX_PATH_BYTES - 1) {
+    fprintf(stderr, "File path is too long or wrong format\n");
+    return 0;
+  }
+  size_t file_size = 0; 
+  uint8_t *raw_data = SDL_LoadFile(full_path, &file_size);
+  if (raw_data == NULL) {
+    fprintf(stderr, "SDL_LoadFile failed: %s\n", SDL_GetError());
+    return 0;
+  }
+  if (file_size == 0) {
+    SDL_free(raw_data);
+    fprintf(stderr, "Font file is empty: %s\n", full_path);
+    return 0;
+  }
+  rlgui_FontSlot *slot = &font_bank->fonts[font_bank->count];
+  int offset = stbtt_GetFontOffsetForIndex(raw_data, collection_index);
+  if (offset < 0 ) {
+    SDL_free(raw_data);
+    fprintf(stderr, "Invalid offset\n");
+    return 0;
+  }
+  int init_ok = stbtt_InitFont(&slot->font_info, raw_data, offset);
+  if (init_ok == 0) {
+    SDL_free(raw_data);
+    fprintf(stderr, "stbtt_InitFont failed\n");
+    return 0;
+  }
+  slot->ttf_data = raw_data;
+  slot->ttf_size = file_size;
+  slot->is_dymanic_font = 1;
+  stbtt_GetFontVMetrics(&slot->font_info, &slot->ascent, &slot->descent, &slot->line_gap);
+
+  font_bank->count += 1;
+  return 1;
+}
+
+static int rlgui__font_bank_load_static(rlgui_FontBank *font_bank, uint8_t *data_ptr, int data_size, int collection_index) {
+  if (font_bank == NULL || data_ptr == NULL) {
+    fprintf(stderr, "Font bank or data pointer is NULL\n");
+    return 0;
+  }
+  if (data_size <= 0) {
+    fprintf(stderr, "data size must greater than 0\n");
+    return 0;
+  }
+  if (font_bank->count >= MAX_FONTS_COUNT) {
+    fprintf(stderr, "Font bank is full\n");
+    return 0;
+  }
+  rlgui_FontSlot *slot = &font_bank->fonts[font_bank->count];
+  int offset = stbtt_GetFontOffsetForIndex(data_ptr, collection_index);
+  if (offset < 0 ) {
+    fprintf(stderr, "Invalid offset\n");
+    return 0;
+  }
+  int init_ok = stbtt_InitFont(&slot->font_info, data_ptr, offset);
+  if (init_ok == 0) {
+    fprintf(stderr, "stbtt_InitFont failed\n");
+    return 0;
+  }
+  slot->ttf_data = data_ptr;
+  slot->ttf_size = data_size;
+  slot->is_dymanic_font = 0;
+  stbtt_GetFontVMetrics(&slot->font_info, &slot->ascent, &slot->descent, &slot->line_gap);
+
+  font_bank->count += 1;
+  return 1;
+}
+
+static void rlgui__font_find_exact_glyph(rlgui_FontBank *font_bank, int codepoint, int *ok, int* font_index, int *glyph_index) {
+  for (int i = 0; i < font_bank->count; i++) {
+    rlgui_FontSlot *slot = &font_bank->fonts[i];
+    int g = stbtt_FindGlyphIndex(&slot->font_info, codepoint);
+    if (g != 0) {
+      *ok = 1;
+      *font_index = i;
+      *glyph_index = g;
+      return;
+    }
+  }
+  *ok = 0;
+  *font_index = -1;
+  *glyph_index = 0;
+  return;
+}
+
+static void rlgui__font_find_glyph(rlgui_FontBank *font_bank, int codepoint, rlgui_FontGlyphLookup *glyph) {
+  int ok = 0;
+  int f_idx = 0;
+  int g_idx = 0;
+  if (font_bank == NULL || font_bank->count <= 0) {
+    fprintf(stderr, "Font bank is not available\n");
+    return;
+  }
+
+  rlgui__font_find_exact_glyph(font_bank, codepoint, &ok, &f_idx, &g_idx);
+  if (ok != 0) {
+    glyph->found = 1;
+    glyph->font_index = f_idx;
+    glyph->glyph_index = g_idx;
+    return;
+  }
+
+  rlgui__font_find_exact_glyph(font_bank, 0xFFFD, &ok, &f_idx, &g_idx);
+  if (ok != 0) {
+    glyph->found = 0;
+    glyph->font_index = f_idx;
+    glyph->glyph_index = g_idx;
+    return;
+  }
+
+  rlgui__font_find_exact_glyph(font_bank, 0x003F, &ok, &f_idx, &g_idx);
+  if (ok != 0) {
+    glyph->found = 0;
+    glyph->font_index = f_idx;
+    glyph->glyph_index = g_idx;
+    return;
+  }
+
+  glyph->found = 0;
+  glyph->font_index = 0;
+  glyph->glyph_index = 0;
+  return;
+}
+// Backend
+int rlgui_init(rlgui_DeviceData *dd, const char *title, int width, int height) {
   SDL_Window *window;
   SDL_GLContext context;
 
@@ -270,11 +476,16 @@ static int rlgui_init(rlgui_DeviceData *dd, const char *title, int width, int he
   dd->loc_uv = glGetAttribLocation(dd->program, "a_uv");
   dd->loc_color = glGetAttribLocation(dd->program, "a_color");
 
+  // Font
+  rlgui_FontBank font_bank;
+  rlgui__font_bank_init(&font_bank);
+  dd->font_bank = font_bank;
+
   return RLGUI_STATUS_OK;
 }
 
 static rlgui_Vertex vertices_array[MAX_VERTICES];
-static void rlgui_render(rlgui_DeviceData *dd, rlgui_Context *ctx) {
+void rlgui_render(rlgui_DeviceData *dd, rlgui_Context *ctx) {
   if (ctx == NULL) {
     return;
   }
@@ -353,7 +564,8 @@ static void rlgui_render(rlgui_DeviceData *dd, rlgui_Context *ctx) {
   glDisableVertexAttribArray(dd->loc_color);
 }
 
-static void rlgui_destroy(rlgui_DeviceData *dd) {
+void rlgui_destroy(rlgui_DeviceData *dd) {
+  rlgui__font_bank_destroy(&dd->font_bank);
   glDeleteBuffers(1, &dd->ebo);
   glDeleteBuffers(1, &dd->vbo);
   glDeleteProgram(dd->program);
@@ -364,21 +576,21 @@ static void rlgui_destroy(rlgui_DeviceData *dd) {
 }
 
 // Frontend
-static rlgui_Rect rlgui_rect(float x, float y, float w, float h) {
+rlgui_Rect rlgui_rect(float x, float y, float w, float h) {
   return (rlgui_Rect){.x = x, .y = y, .w = w, .h = h};
 }
 
-static rlgui_Color rlgui_color(uint8_t r, uint8_t g,uint8_t b,uint8_t a) {
+rlgui_Color rlgui_color(uint8_t r, uint8_t g,uint8_t b,uint8_t a) {
   return (rlgui_Color){.r = r, .g = g, .b = b, .a = a};
 }
 
-static void rlgui_begin(rlgui_Context *ctx, int width, int height) {
+void rlgui_begin(rlgui_Context *ctx, int width, int height) {
   ctx->screen_w = width;
   ctx->screen_h = height;
   ctx->command_count = 0;
 }
 
-static rlgui_Command *rlgui__ctx_push_cmd(rlgui_Context *ctx, rlgui_CommandType type) {
+rlgui_Command *rlgui__ctx_push_cmd(rlgui_Context *ctx, rlgui_CommandType type) {
   if (ctx->command_count >= MAX_COMMANDS) {
     return NULL;
   }
@@ -386,7 +598,7 @@ static rlgui_Command *rlgui__ctx_push_cmd(rlgui_Context *ctx, rlgui_CommandType 
   cmd->type = type;
   return cmd;
 }
-static void rlgui_draw_rect(rlgui_Context *ctx, rlgui_Rect rect, rlgui_Color color) {
+void rlgui_draw_rect(rlgui_Context *ctx, rlgui_Rect rect, rlgui_Color color) {
   if (rect.w == 0 || rect.h == 0 || color.a == 0) {
     return;
   }

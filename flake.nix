@@ -18,9 +18,8 @@
           pkg-config
 
           # Development tools
-          clang
-          lld
           clang-tools
+          lld
           lldb
           gdb
         ];

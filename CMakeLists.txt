@@ -29,4 +29,35 @@ target_compile_options(ryzc PRIVATE
 target_link_libraries(ryzc PRIVATE
   OpenGL::GLES2
   SDL3::SDL3
+  m
 )
+
+enable_testing()
+
+add_executable(test_milestone2
+  tests/test_milestone2.c
+)
+
+target_include_directories(test_milestone2 PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_options(test_milestone2 PRIVATE
+  -Wall
+  -Wextra
+  -pedantic
+)
+
+target_link_libraries(test_milestone2 PRIVATE
+  OpenGL::GLES2
+  SDL3::SDL3
+  m
+)
+
+add_test(NAME milestone2 COMMAND test_milestone2)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets")
+  file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/assets"
+       DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
