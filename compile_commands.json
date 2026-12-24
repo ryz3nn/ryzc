@@ -1,1 +1,20 @@
-build/compile_commands.json
+[
+{
+  "directory": "/home/derek/projects/ryzc/build",
+  "command": "/nix/store/i52d7j6ma8bh4ggg4r2hl4af7bychdpa-clang-wrapper-21.1.8/bin/clang -I/home/derek/projects/ryzc/include -I/home/derek/projects/ryzc/src -g -std=c99 -Wall -Wextra -pedantic -o CMakeFiles/ryzc.dir/src/main.c.o -c /home/derek/projects/ryzc/src/main.c",
+  "file": "/home/derek/projects/ryzc/src/main.c",
+  "output": "/home/derek/projects/ryzc/build/CMakeFiles/ryzc.dir/src/main.c.o"
+},
+{
+  "directory": "/home/derek/projects/ryzc/build",
+  "command": "/nix/store/i52d7j6ma8bh4ggg4r2hl4af7bychdpa-clang-wrapper-21.1.8/bin/clang -I/home/derek/projects/ryzc/include -I/home/derek/projects/ryzc/src -g -std=c99 -Wall -Wextra -pedantic -o CMakeFiles/test_milestone2.dir/tests/test_milestone2.c.o -c /home/derek/projects/ryzc/tests/test_milestone2.c",
+  "file": "/home/derek/projects/ryzc/tests/test_milestone2.c",
+  "output": "/home/derek/projects/ryzc/build/CMakeFiles/test_milestone2.dir/tests/test_milestone2.c.o"
+},
+{
+  "directory": "/home/derek/projects/ryzc/build",
+  "command": "/nix/store/i52d7j6ma8bh4ggg4r2hl4af7bychdpa-clang-wrapper-21.1.8/bin/clang -I/home/derek/projects/ryzc/include -I/home/derek/projects/ryzc/src -g -std=c99 -Wall -Wextra -pedantic -o CMakeFiles/test_font_m3.dir/tests/test_font_m3.c.o -c /home/derek/projects/ryzc/tests/test_font_m3.c",
+  "file": "/home/derek/projects/ryzc/tests/test_font_m3.c",
+  "output": "/home/derek/projects/ryzc/build/CMakeFiles/test_font_m3.dir/tests/test_font_m3.c.o"
+}
+]

@@ -57,6 +57,29 @@ target_link_libraries(test_milestone2 PRIVATE
 
 add_test(NAME milestone2 COMMAND test_milestone2)
 
+add_executable(test_font_m3
+  tests/test_font_m3.c
+)
+
+target_include_directories(test_font_m3 PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_compile_options(test_font_m3 PRIVATE
+  -Wall
+  -Wextra
+  -pedantic
+)
+
+target_link_libraries(test_font_m3 PRIVATE
+  OpenGL::GLES2
+  SDL3::SDL3
+  m
+)
+
+add_test(NAME font_m3 COMMAND test_font_m3)
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/assets")
   file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/assets"
        DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")

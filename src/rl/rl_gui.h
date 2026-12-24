@@ -17,9 +17,11 @@
 #define MAX_QUADS 2048 // Max: 16384
 #define MAX_VERTICES (MAX_QUADS * 4)
 #define MAX_INDICES (MAX_QUADS * 6)
+  // Text rendering
 #define ATLAS_SIZE 1024
 #define MAX_FONTS_COUNT 4
 #define MAX_PATH_BYTES 1024
+#define UTF8_REPLACEMENT 0xFFFD
 
 ///  Declaration
 typedef enum {
@@ -30,7 +32,7 @@ typedef enum {
 // Font
 typedef struct {
   uint8_t* ttf_data;  
-  int ttf_size;
+  size_t ttf_size;
   int is_dymanic_font;
   stbtt_fontinfo font_info; 
   int ascent;
@@ -48,23 +50,7 @@ typedef struct {
   int glyph_index;
   int found;
 } rlgui_FontGlyphLookup;
-// Device
-typedef struct {
-  SDL_Window *window;
-  SDL_GLContext context;
 
-  GLuint program;
-  GLuint vbo;
-  GLuint ebo;
-  GLuint atlas_tex;
-  rlgui_FontBank font_bank;
-
-  GLint loc_projection;
-  GLint loc_position;
-  GLint loc_uv;
-  GLint loc_color;
-  GLint loc_atlas;
-} rlgui_DeviceData;
 
 // Context
 typedef struct {
@@ -104,15 +90,35 @@ typedef struct {
   int command_count;
 } rlgui_Context;
 
+// Device
+typedef struct {
+  SDL_Window *window;
+  SDL_GLContext context;
+
+  GLuint program;
+  GLuint vbo;
+  GLuint ebo;
+  rlgui_Vertex vertices_array[MAX_VERTICES];
+  int vertex_count;
+  GLuint atlas_tex;
+  rlgui_FontBank font_bank;
+
+  GLint loc_projection;
+  GLint loc_position;
+  GLint loc_uv;
+  GLint loc_color;
+  GLint loc_atlas;
+} rlgui_DeviceData;
+
 // Public API
 int rlgui_init(rlgui_DeviceData *dd, const char *title, int width, int height);
 void rlgui_render(rlgui_DeviceData *dd, rlgui_Context *ctx);
 void rlgui_destroy(rlgui_DeviceData *dd);
 
 void rlgui_begin(rlgui_Context *ctx, int width, int height);
-void rlgui_end(rlgui_Context *ctx);
 rlgui_Rect rlgui_rect(float x, float y, float w, float h);
 rlgui_Color rlgui_color(uint8_t r, uint8_t g,uint8_t b,uint8_t a);
+void rlgui_draw_rect(rlgui_Context *ctx, rlgui_Rect rect, rlgui_Color color);
 
 #endif // INCLUDE_RL_GUI_H
 
@@ -123,15 +129,19 @@ rlgui_Color rlgui_color(uint8_t r, uint8_t g,uint8_t b,uint8_t a);
 // Helper
 static GLuint rlgui__load_shader(GLenum type, const char *src);
 static rlgui_Command *rlgui__ctx_push_cmd(rlgui_Context *ctx, rlgui_CommandType type);
-static void rlgui__draw_flush_batch(rlgui_DeviceData *dd, rlgui_Vertex *vertices_array, int *vertex_count);
+static void rlgui__draw_flush_batch(rlgui_DeviceData *dd);
 static int rlgui__font_bank_init(rlgui_FontBank *font_bank);
 static void rlgui__font_bank_destroy(rlgui_FontBank *font_bank);
 static int rlgui__font_bank_load_file(rlgui_FontBank *font_bank, const char *path, int collection_index);
 static int rlgui__font_bank_load_static(rlgui_FontBank *font_bank, uint8_t *data_ptr, int data_size, int collection_index);
 static void rlgui__font_find_exact_glyph(rlgui_FontBank *font_bank, int codepoint, int *ok, int* font_index, int *glyph_index);
 static void rlgui__font_find_glyph(rlgui_FontBank *font_bank, int codepoint, rlgui_FontGlyphLookup *glyph);
-       //
-       //
+static int rlgui__utf8_is_cont_byte(uint8_t byte);
+static uint32_t rlgui__utf8_decoder_next(const char **cursor, const char *end);
+static uint32_t rlgui__utf8_decoder_next_cstr(const char **cursor);
+static int rlgui__utf8_decoder_prev_offset(const char *buffer, int offset);
+
+
 static GLuint rlgui__load_shader(GLenum type, const char *src) {
   GLint compiled;
   GLuint shader = glCreateShader(type);
@@ -154,14 +164,14 @@ static GLuint rlgui__load_shader(GLenum type, const char *src) {
 }
 
 
-static void rlgui__draw_flush_batch(rlgui_DeviceData *dd, rlgui_Vertex *vertices_array, int *vertex_count) {
-  if (*vertex_count == 0 ) {
+static void rlgui__draw_flush_batch(rlgui_DeviceData *dd) {
+  if (dd->vertex_count == 0 ) {
     return;
   }
-  glBufferData(GL_ARRAY_BUFFER, (*vertex_count) * sizeof(rlgui_Vertex), vertices_array, GL_STREAM_DRAW);
-  int quad = (*vertex_count) / 4;
+  glBufferData(GL_ARRAY_BUFFER, (dd->vertex_count) * sizeof(rlgui_Vertex), dd->vertices_array, GL_STREAM_DRAW);
+  int quad = (dd->vertex_count) / 4;
   glDrawElements(GL_TRIANGLES, quad * 6, GL_UNSIGNED_SHORT, 0);
-  *vertex_count = 0;
+  dd->vertex_count = 0;
 }
 
 static int rlgui__font_bank_init(rlgui_FontBank *font_bank) {
@@ -341,10 +351,150 @@ static void rlgui__font_find_glyph(rlgui_FontBank *font_bank, int codepoint, rlg
   glyph->glyph_index = 0;
   return;
 }
+
+static int rlgui__utf8_is_cont_byte(uint8_t byte) {
+  if ((byte & 0xC0) == 0x80) {
+    return 1;
+  }
+  return 0;
+}
+
+static uint32_t rlgui__utf8_decoder_next(const char **cursor, const char *end) {
+  if (cursor == NULL || *cursor == NULL || end == NULL || *cursor >= end) {
+    return UTF8_REPLACEMENT;
+  }
+  const uint8_t *p = (const uint8_t*)(*cursor);
+  int remain = (int)(end - *cursor);
+  uint8_t b[4];
+  b[0] = p[0];
+
+  // Case 1: 1 byte ASCII (0xxxxxxx)
+  if (b[0] < 0x80) {
+    *cursor += 1;
+    return (uint32_t)b[0];
+  }
+
+  // Case 2: 2 bytes (110xxxxx 10xxxxxx)
+  if (b[0] >= 0xC2 && b[0] <= 0xDF) {
+    if (remain < 2) {
+      *cursor += 1;
+      return (uint32_t)UTF8_REPLACEMENT;
+    }
+
+    b[1] = p[1];
+    if (rlgui__utf8_is_cont_byte(b[1]) == 0) {
+      *cursor += 1;
+      return (uint32_t)UTF8_REPLACEMENT;
+    }
+
+    uint32_t cp = (uint32_t)((b[0] & 0x1F) << 6) | (uint32_t)(b[1] & 0x3F);
+    *cursor += 2;
+    return cp;
+  }
+
+  // Case 3: 3 bytes (1110xxxx 10xxxxxx 10xxxxxx)
+  if (b[0] >= 0xE0 && b[0] <= 0xEF) {
+    if (remain < 3) {
+      *cursor += 1;
+      return (uint32_t)UTF8_REPLACEMENT;
+    }
+    b[1] = p[1];
+    b[2] = p[2];
+    if (rlgui__utf8_is_cont_byte(b[1]) == 0 || rlgui__utf8_is_cont_byte(b[2]) == 0) {
+      *cursor += 1;
+      return (uint32_t)UTF8_REPLACEMENT;
+    }
+
+    uint32_t cp = (uint32_t)((b[0] & 0x0F) << 12) 
+                  | (uint32_t)((b[1] & 0x3F) << 6) 
+                  | (uint32_t)(b[2] & 0x3F);
+    if (cp < 0x0800 || (cp >= 0xD800 && cp <= 0xDFFF)) {
+      *cursor += 1;
+      return (uint32_t)UTF8_REPLACEMENT;
+    }
+
+    *cursor += 3;
+    return cp;
+
+  }
+
+  // Case 4: 4 bytes (11110xxx 10xxxxxx 10xxxxxx 10xxxxxx)
+  if (b[0] >= 0xF0 && b[0] <= 0xF4) {
+    if (remain < 4) {
+      *cursor += 1;
+      return (uint32_t)UTF8_REPLACEMENT;
+    }
+
+    b[1] = p[1];
+    b[2] = p[2];
+    b[3] = p[3];
+    if (rlgui__utf8_is_cont_byte(b[1]) == 0 
+        || rlgui__utf8_is_cont_byte(b[2])  == 0
+        || rlgui__utf8_is_cont_byte(b[3]) == 0) {
+      *cursor += 1;
+      return (uint32_t)UTF8_REPLACEMENT;
+    }
+  uint32_t cp = (((uint32_t)(b[0] & 0x07)) << 18)
+           | (((uint32_t)(b[1] & 0x3F)) << 12)
+           | (((uint32_t)(b[2] & 0x3F)) << 6)
+           |  ((uint32_t)(b[3] & 0x3F));
+  if (cp < 0x10000 || cp > 0x10FFFF) {
+      *cursor += 1;
+      return (uint32_t)UTF8_REPLACEMENT;
+  }
+
+  *cursor += 4;
+  return cp;
+  }
+
+  *cursor += 1;
+  return UTF8_REPLACEMENT;
+}
+
+static uint32_t rlgui__utf8_decoder_next_cstr(const char **cursor) {
+  if (cursor == NULL || *cursor == NULL || **cursor == '\0') {
+    return 0;
+  }
+  const uint8_t *p = (const uint8_t*)(*cursor);
+  int probe_len = 0;
+  while (probe_len < 4 && p[probe_len] != 0) {
+    probe_len += 1;
+  }
+
+  return rlgui__utf8_decoder_next(cursor, *cursor + probe_len);
+}
+  
+static int rlgui__utf8_decoder_prev_offset(const char *buffer, int offset) {
+  if (buffer == NULL || offset <= 0) {
+    return 0;
+  }
+  const uint8_t *p = (const uint8_t*)buffer;
+  int i = offset - 1;
+  int step = 0;
+  while (i > 0 && step < 3 && rlgui__utf8_is_cont_byte(p[i])) {
+    i -= 1;
+    step += 1;
+  }
+
+  return i;
+}
+
+
 // Backend
 int rlgui_init(rlgui_DeviceData *dd, const char *title, int width, int height) {
   SDL_Window *window;
   SDL_GLContext context;
+  if (dd == NULL) {
+    return RLGUI_STATUS_ERR;
+  }
+  dd->window = NULL;
+  dd->context = NULL;
+  dd->program = 0;
+  dd->vbo = 0;
+  dd->ebo = 0;
+  dd->vertex_count = 0;
+  dd->atlas_tex = 0;
+  rlgui__font_bank_init(&dd->font_bank);
 
   // Platform init: SDL3
   if (!SDL_Init(SDL_INIT_VIDEO)) {
@@ -476,17 +626,11 @@ int rlgui_init(rlgui_DeviceData *dd, const char *title, int width, int height) {
   dd->loc_uv = glGetAttribLocation(dd->program, "a_uv");
   dd->loc_color = glGetAttribLocation(dd->program, "a_color");
 
-  // Font
-  rlgui_FontBank font_bank;
-  rlgui__font_bank_init(&font_bank);
-  dd->font_bank = font_bank;
-
   return RLGUI_STATUS_OK;
 }
 
-static rlgui_Vertex vertices_array[MAX_VERTICES];
 void rlgui_render(rlgui_DeviceData *dd, rlgui_Context *ctx) {
-  if (ctx == NULL) {
+  if (ctx == NULL || dd == NULL || ctx->screen_w <= 0 || ctx->screen_h <= 0) {
     return;
   }
   // Render State: alpha, blending, ...
@@ -524,11 +668,10 @@ void rlgui_render(rlgui_DeviceData *dd, rlgui_Context *ctx) {
   glVertexAttribPointer(dd->loc_color, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(rlgui_Vertex), (const void *)offsetof(rlgui_Vertex, r));
 
   // Flush and draw
-  int vertex_count = 0;
   for (int i = 0; i < ctx->command_count; i++) {
     const rlgui_Command *cmd = &ctx->commands[i];
-    if (vertex_count + 4 > MAX_VERTICES) {
-      rlgui__draw_flush_batch(dd, vertices_array, &vertex_count);
+    if (dd->vertex_count + 4 > MAX_VERTICES) {
+      rlgui__draw_flush_batch(dd);
     }
     
     switch (cmd->type) {
@@ -541,21 +684,21 @@ void rlgui_render(rlgui_DeviceData *dd, rlgui_Context *ctx) {
         float v = 1.0f / (float)ATLAS_SIZE;
         rlgui_Color c = cmd->color;
 
-        vertices_array[vertex_count + 0] =
+        dd->vertices_array[dd->vertex_count + 0] =
             (rlgui_Vertex){.x = x, .y = y, .u = u, .v = v, .r = c.r, .g = c.g, .b = c.b, .a = c.a};
-        vertices_array[vertex_count + 1] =
+        dd->vertices_array[dd->vertex_count + 1] =
             (rlgui_Vertex){.x = x + w, .y = y, .u = u, .v = v, .r = c.r, .g = c.g, .b = c.b, .a = c.a};
-        vertices_array[vertex_count + 2] =
+        dd->vertices_array[dd->vertex_count + 2] =
             (rlgui_Vertex){.x = x + w, .y = y + h, .u = u, .v = v, .r = c.r, .g = c.g, .b = c.b, .a = c.a};
-        vertices_array[vertex_count + 3] =
+        dd->vertices_array[dd->vertex_count + 3] =
             (rlgui_Vertex){.x = x, .y = y + h, .u = u, .v = v, .r = c.r, .g = c.g, .b = c.b, .a = c.a};
         break;
       }
     }
-    vertex_count += 4;
+    dd->vertex_count += 4;
   }
-  if (vertex_count > 0) {
-    rlgui__draw_flush_batch(dd, vertices_array, &vertex_count);
+  if (dd->vertex_count > 0) {
+    rlgui__draw_flush_batch(dd);
   }
 
   // Clean: disable, unbind, ....
@@ -565,6 +708,9 @@ void rlgui_render(rlgui_DeviceData *dd, rlgui_Context *ctx) {
 }
 
 void rlgui_destroy(rlgui_DeviceData *dd) {
+  if (dd == NULL ) {
+    return;
+  }
   rlgui__font_bank_destroy(&dd->font_bank);
   glDeleteBuffers(1, &dd->ebo);
   glDeleteBuffers(1, &dd->vbo);
@@ -590,7 +736,7 @@ void rlgui_begin(rlgui_Context *ctx, int width, int height) {
   ctx->command_count = 0;
 }
 
-rlgui_Command *rlgui__ctx_push_cmd(rlgui_Context *ctx, rlgui_CommandType type) {
+static rlgui_Command *rlgui__ctx_push_cmd(rlgui_Context *ctx, rlgui_CommandType type) {
   if (ctx->command_count >= MAX_COMMANDS) {
     return NULL;
   }
