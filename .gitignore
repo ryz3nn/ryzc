@@ -1,5 +1,5 @@
 build/
 .cache/
-dev-profile
-dev-profile-*-link
+.dev-profile
+.dev-profile-*-link
 
